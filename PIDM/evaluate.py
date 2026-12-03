@@ -1,13 +1,14 @@
-"""Evaluate conditional-DDPM reconstructions and their Kolmogorov residual.
+"""Evaluate conditional-DDPM reconstructions and their Kolmogorov residuals.
 
 For every selected center frame, the PIDM independently predicts the five
 consecutive vorticity fields from k-2 through k+2 from their sparse observations.
 The residual is computed only from those predictions. Ground-truth vorticity is
 used only for reconstruction metrics.
 
-The spatial right-hand side and five-frame temporal weak form match
-``PIDM/model.py``. Composite Simpson quadrature integrates the RHS over the
-window, so no pointwise finite-difference derivative is used.
+The five-frame temporal weak form matches ``PIDM/model.py`` and integrates the
+spatial RHS with composite Simpson quadrature. The strong form uses the same
+spatial RHS at the center frame and the five-point, fourth-order centered
+time derivative from ``ddpm_sparse_cfg/evaluate.py``.
 """
 
 import argparse
@@ -46,7 +47,7 @@ FORCING_WAVENUMBER = 4
 
 
 class KolmogorovResidual:
-    """Five-frame temporal weak residual used by ``PIDM/model.py``."""
+    """Strong and temporal weak Kolmogorov residuals on a five-frame window."""
 
     def __init__(
         self,
@@ -190,6 +191,24 @@ class KolmogorovResidual:
         omega_k_plus_2: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return weak temporal rate, Simpson-averaged RHS, and residual."""
+        temporal_rate, rhs_time_average, weak_residual, _ = self.residual_components(
+            omega_k_minus_2,
+            omega_k_minus_1,
+            omega_k,
+            omega_k_plus_1,
+            omega_k_plus_2,
+        )
+        return temporal_rate, rhs_time_average, weak_residual
+
+    def residual_components(
+        self,
+        omega_k_minus_2: torch.Tensor,
+        omega_k_minus_1: torch.Tensor,
+        omega_k: torch.Tensor,
+        omega_k_plus_1: torch.Tensor,
+        omega_k_plus_2: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return weak time rate, averaged RHS, weak residual, and strong residual."""
         fields = (
             omega_k_minus_2,
             omega_k_minus_1,
@@ -229,8 +248,12 @@ class KolmogorovResidual:
             + 4.0 * rhs_plus_1
             + rhs_plus_2
         ) / 12.0
-        residual = temporal_rate - rhs_time_average
-        return temporal_rate, rhs_time_average, residual
+        weak_residual = temporal_rate - rhs_time_average
+        d_omega_dt = (
+            w_minus_2 - 8.0 * w_minus_1 + 8.0 * w_plus_1 - w_plus_2
+        ) / (12.0 * self.dt)
+        strong_residual = d_omega_dt - rhs_cur
+        return temporal_rate, rhs_time_average, weak_residual, strong_residual
 
 
 def _sample_subset(
@@ -269,6 +292,7 @@ def evaluate_on_test(
     temporal_sq_sum = 0.0
     rhs_sq_sum = 0.0
     residual_sq_sum = 0.0
+    strong_residual_sq_sum = 0.0
     residual_sum = 0.0
     residual_abs_sum = 0.0
     residual_absmax = 0.0
@@ -286,8 +310,8 @@ def evaluate_on_test(
         )
     )
     print("Residual input: five PIDM-predicted consecutive frames")
-    print("Temporal residual: five-frame weak form")
-    print("RHS quadrature: 5-point composite Simpson")
+    print("Weak form: five-frame composite Simpson balance")
+    print("Strong form: five-point centered time derivative at the center frame")
     print(
         f"dt={residual_evaluator.dt}, "
         f"Re={residual_evaluator.reynolds_number:g}, "
@@ -372,8 +396,13 @@ def evaluate_on_test(
         omega_plus_1_pred = omega_plus_1_pred_norm * scale + mean
         omega_plus_2_pred = omega_plus_2_pred_norm * scale + mean
 
-        # The residual depends only on generated fields, never ground truth.
-        temporal_rate, rhs_time_average, residual = residual_evaluator.components(
+        # Both residuals use the same five generated fields.
+        (
+            temporal_rate,
+            rhs_time_average,
+            residual,
+            strong_residual,
+        ) = residual_evaluator.residual_components(
             omega_minus_2_pred.float(),
             omega_minus_1_pred.float(),
             omega_pred.float(),
@@ -395,6 +424,7 @@ def evaluate_on_test(
         rhs_sq_sum += rhs_time_average.double().square().sum().item()
         residual_double = residual.double()
         residual_sq_sum += residual_double.square().sum().item()
+        strong_residual_sq_sum += strong_residual.double().square().sum().item()
         residual_sum += residual_double.sum().item()
         residual_abs_sum += residual_double.abs().sum().item()
         residual_absmax = max(
@@ -425,6 +455,8 @@ def evaluate_on_test(
         "sensor_mse": sensor_sq_sum / sensor_points,
         "temporal_derivative_mse": temporal_mse,
         "rhs_mse": rhs_mse,
+        "weak_form_physics_mse": physics_mse,
+        "strong_form_physics_mse": strong_residual_sq_sum / residual_points,
         "physics_mse": physics_mse,
         "residual_mse": physics_mse,
         "residual_rmse": math.sqrt(physics_mse),
@@ -435,6 +467,7 @@ def evaluate_on_test(
         "total_time": total_time,
         "residual_points": residual_points,
         "_residual_sq_sum": residual_sq_sum,
+        "_strong_residual_sq_sum": strong_residual_sq_sum,
         "_residual_sum": residual_sum,
         "_residual_abs_sum": residual_abs_sum,
         "_temporal_sq_sum": temporal_sq_sum,
@@ -450,7 +483,8 @@ def evaluate_on_test(
     print(f"Sensor MSE:              {metrics['sensor_mse']:.9e}")
     print(f"temporal_derivative_mse: {metrics['temporal_derivative_mse']:.9e}")
     print(f"rhs_mse:                 {metrics['rhs_mse']:.9e}")
-    print(f"residual_mse:            {metrics['residual_mse']:.9e}")
+    print(f"weak_form_physics_mse:    {metrics['weak_form_physics_mse']:.9e}")
+    print(f"strong_form_physics_mse:  {metrics['strong_form_physics_mse']:.9e}")
     print(f"residual_rmse:           {metrics['residual_rmse']:.9e}")
     print(f"Residual mean:           {metrics['residual_mean']:.9e}")
     print(f"Residual |mean|:         {metrics['residual_absmean']:.9e}")
@@ -536,13 +570,10 @@ def run_eval(
     model.eval()
 
     cfg = _config_from_checkpoint(cfg_dict)
-    # Sampling does not use these PDE values, but current model.py validates
-    # their consistency in DDPMTrainer. This also permits evaluation of older
-    # PIDM checkpoints whose stored diagnostic viscosity preceded Re=250 data.
-    cfg.dt_phys = dt
-    cfg.reynolds_number = reynolds_number
-    cfg.viscosity = viscosity
-    cfg.forcing_wavenumber = forcing_wavenumber
+    # Use the checkpoint's PDE settings for the training-loss estimate.
+    # Older checkpoints stored viscosity without a Reynolds number.
+    if "reynolds_number" not in cfg_dict and cfg.viscosity > 0:
+        cfg.reynolds_number = 1.0 / cfg.viscosity
     trainer = DDPMTrainer(
         model, cfg, device, data_mean=mean, data_std=std
     )
@@ -601,6 +632,8 @@ def run_eval(
         num_batches=num_batches,
         guidance_scale=guidance_scale,
     )
+    test_metrics["normalized_mse"] = test_metrics["mse"] / (std + 1e-8) ** 2
+    print(f"Normalized test MSE (MLflow scale): {test_metrics['normalized_mse']:.9e}")
 
     sample_count = train_metrics["total_samples"] + test_metrics["total_samples"]
     residual_points = (
@@ -610,6 +643,10 @@ def run_eval(
         train_metrics["_residual_sq_sum"]
         + test_metrics["_residual_sq_sum"]
     ) / residual_points
+    strong_residual_sq_sum = (
+        train_metrics["_strong_residual_sq_sum"]
+        + test_metrics["_strong_residual_sq_sum"]
+    )
     temporal_mse = (
         train_metrics["_temporal_sq_sum"]
         + test_metrics["_temporal_sq_sum"]
@@ -638,6 +675,8 @@ def run_eval(
         "sensor_mse": sample_weighted("sensor_mse"),
         "temporal_derivative_mse": temporal_mse,
         "rhs_mse": rhs_mse,
+        "weak_form_physics_mse": physics_mse,
+        "strong_form_physics_mse": strong_residual_sq_sum / residual_points,
         "physics_mse": physics_mse,
         "residual_mse": physics_mse,
         "residual_rmse": math.sqrt(physics_mse),
@@ -662,13 +701,32 @@ def run_eval(
         f"{combined_metrics['temporal_derivative_mse']:.9e}"
     )
     print(f"rhs_mse:         {combined_metrics['rhs_mse']:.9e}")
-    print(f"residual_mse:    {combined_metrics['residual_mse']:.9e}")
+    print(f"weak_form_physics_mse:   {combined_metrics['weak_form_physics_mse']:.9e}")
+    print(f"strong_form_physics_mse: {combined_metrics['strong_form_physics_mse']:.9e}")
     print(f"residual_rmse:   {combined_metrics['residual_rmse']:.9e}")
     print(f"Residual mean:   {combined_metrics['residual_mean']:.9e}")
     print(f"Residual |mean|: {combined_metrics['residual_absmean']:.9e}")
     print(f"Residual |max|:  {combined_metrics['residual_absmax']:.9e}")
     print(f"Guidance scale:  {guidance_scale}")
     print(f"{'=' * 60}\n")
+    # Match the training batch size and sensor layout for this estimate.
+    physics_subset = train_subset
+    if sensor_stride != 8:
+        physics_windows = NavierStokesSparseDataset(
+            train_windows.x, mean=mean, std=std, sensor_stride=8
+        )
+        physics_subset = Subset(physics_windows, train_subset.indices)
+    physics_loader = DataLoader(
+        physics_subset, **{**loader_kwargs, "batch_size": cfg.batch_size}
+    )
+    train_metrics["train_loss_physics"] = trainer.eval_physics_loss(
+        physics_loader, num_batches=num_batches
+    )
+    print(
+        "train_loss_physics (checkpoint estimate on train samples): "
+        f"{train_metrics['train_loss_physics']:.9e}"
+    )
+
     return {
         "train": train_metrics,
         "test": test_metrics,
@@ -680,7 +738,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Evaluate PIDM reconstructions and the repository-consistent "
-            "five-frame temporal weak Kolmogorov residual."
+            "five-frame strong and temporal weak Kolmogorov residuals."
         )
     )
     parser.add_argument(

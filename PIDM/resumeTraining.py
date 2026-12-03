@@ -54,8 +54,11 @@ def main():
     p.add_argument(
         "--additional-epochs",
         type=int,
-        default=10,
-        help="Number of epochs to train after loading the checkpoint.",
+        default=None,
+        help=(
+            "Override the number of continuation epochs. If omitted, use "
+            "DiffusionConfig.epochs from PIDM/model.py."
+        ),
     )
     p.add_argument(
         "--mlflow-run-id",

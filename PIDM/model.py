@@ -20,6 +20,7 @@
 
 import math
 import os
+import tempfile
 import time
 from dataclasses import dataclass
 from typing import Optional, Tuple, Dict, Any
@@ -417,7 +418,7 @@ class DiffusionConfig:
     use_pcgrad: bool = True
     # Every batch uses exactly this many independently selected examples for
     # physics, with diffusion timesteps sampled uniformly from [0, t_max).
-    physics_examples_per_batch: int = 32
+    physics_examples_per_batch: int = 64
     physics_t_max: int = 100
     physics_scale_epsilon: float = 1e-12
     dt_phys: float = KOLMOGOROV_DT_PHYS
@@ -898,6 +899,43 @@ class DDPMTrainer:
             projection_applied,
         )
 
+    def _predict_physics_fields(self, batch, n_phys: int):
+        """Denoise a five-frame window with shared diffusion timesteps and noise."""
+        omega_before, x0, omega_after, cond_before, cond, cond_after = batch
+        batch_size = x0.size(0)
+        if batch_size < n_phys:
+            raise ValueError(
+                f"Batch has {batch_size} examples, but physics_examples_per_batch={n_phys}"
+            )
+        indices = torch.randperm(batch_size, device=self.device)[:n_phys]
+        t = torch.randint(0, self.cfg.physics_t_max, (n_phys,), device=self.device)
+
+        center = x0.to(self.device)[indices]
+        noise = torch.randn_like(center)
+        sqrt_acp = extract(self.sqrt_alphas_cumprod, t, center.shape)
+        sqrt_om = extract(self.sqrt_one_minus_alphas_cumprod, t, center.shape)
+        scale = self.data_std + 1e-8
+
+        def predict_clean(field, field_cond):
+            noisy = self.q_sample(field, t, noise)
+            eps = self.model(noisy, t, field_cond.to(self.device)[indices])
+            clean = (noisy - sqrt_om * eps) / (sqrt_acp + 1e-8)
+            return clean * scale + self.data_mean
+
+        center_prediction = predict_clean(center, cond)
+        return (
+            predict_clean(omega_before[:, 0].to(self.device)[indices], cond_before[:, 0]),
+            predict_clean(omega_before[:, 1].to(self.device)[indices], cond_before[:, 1]),
+            center_prediction,
+            predict_clean(omega_after[:, 0].to(self.device)[indices], cond_after[:, 0]),
+            predict_clean(omega_after[:, 1].to(self.device)[indices], cond_after[:, 1]),
+        )
+
+    def _physics_residual_and_loss(self, fields):
+        # Keep the FFT calculation in float32 even when the model uses AMP.
+        residual = self.pde_residual(*(field.float() for field in fields))
+        return residual, F.mse_loss(residual, torch.zeros_like(residual))
+
     def train_one_epoch(self, loader: DataLoader, epoch: int):
         self.model.train()
         total_loss = 0.0
@@ -946,16 +984,6 @@ class DDPMTrainer:
             x0 = x0.to(self.device)
             cond = cond.to(self.device)
 
-            # Use the complete five-frame window for the temporal weak form.
-            omega_minus_2 = omega_before[:, 0].to(self.device)
-            omega_minus_1 = omega_before[:, 1].to(self.device)
-            omega_plus_1 = omega_after[:, 0].to(self.device)
-            omega_plus_2 = omega_after[:, 1].to(self.device)
-            cond_minus_2 = cond_before[:, 0].to(self.device)
-            cond_minus_1 = cond_before[:, 1].to(self.device)
-            cond_plus_1 = cond_after[:, 0].to(self.device)
-            cond_plus_2 = cond_after[:, 1].to(self.device)
-
             B = x0.size(0)
             t = torch.randint(0, self.cfg.T, (B,), device=self.device, dtype=torch.long)
             noise = torch.randn_like(x0)
@@ -985,75 +1013,18 @@ class DDPMTrainer:
 
                 loss_diff = loss / max(denom, 1)
 
-                # Physics sampling is independent of the diffusion-loss
-                # timesteps and condition-dropout split above. This guarantees
-                # a fixed amount of PDE supervision in every full batch.
-                n_phys = self.cfg.physics_examples_per_batch
-                if B < n_phys:
-                    raise ValueError(
-                        f"Batch has {B} examples, but physics_examples_per_batch={n_phys}"
-                    )
-                idx_phys = torch.randperm(B, device=self.device)[:n_phys]
-                t_phys = torch.randint(
-                    0,
-                    self.cfg.physics_t_max,
-                    (n_phys,),
-                    device=self.device,
-                    dtype=torch.long,
+                # Physics sampling is independent of the diffusion loss above.
+                physics_fields = self._predict_physics_fields(
+                    (omega_before, x0, omega_after, cond_before, cond, cond_after),
+                    self.cfg.physics_examples_per_batch,
                 )
-
-                # Couple the forward-diffusion perturbation across all five
-                # physical frames. Each frame retains the correct q(x_t|x_0)
-                # marginal, while shared noise prevents independent denoising
-                # errors from being amplified when the weak balance is
-                # normalized by its 4*dt integration-window width.
-                physics_noise = torch.randn_like(x0[idx_phys])
-                x_t_phys = self.q_sample(x0[idx_phys], t_phys, physics_noise)
-                sqrt_acp_phys = extract(
-                    self.sqrt_alphas_cumprod, t_phys, x_t_phys.shape
-                )
-                sqrt_om_phys = extract(
-                    self.sqrt_one_minus_alphas_cumprod, t_phys, x_t_phys.shape
-                )
-
-                eps_pred_center = self.model(
-                    x_t_phys, t_phys, cond[idx_phys]
-                )
-                x0_pred = (
-                    x_t_phys - sqrt_om_phys * eps_pred_center
-                ) / (sqrt_acp_phys + 1e-8)
-
-                def predict_clean_neighbor(field, field_cond):
-                    selected_field = field[idx_phys]
-                    neighbor_noisy = self.q_sample(
-                        selected_field, t_phys, physics_noise
-                    )
-                    neighbor_eps = self.model(
-                        neighbor_noisy, t_phys, field_cond[idx_phys]
-                    )
-                    return (
-                        neighbor_noisy - sqrt_om_phys * neighbor_eps
-                    ) / (sqrt_acp_phys + 1e-8)
-
-                x_minus_2_pred = predict_clean_neighbor(
-                    omega_minus_2, cond_minus_2
-                )
-                x_minus_1_pred = predict_clean_neighbor(
-                    omega_minus_1, cond_minus_1
-                )
-                x_plus_1_pred = predict_clean_neighbor(
-                    omega_plus_1, cond_plus_1
-                )
-                x_plus_2_pred = predict_clean_neighbor(
-                    omega_plus_2, cond_plus_2
-                )
-
-                scale = self.data_std + 1e-8
-                x0_phys = x0_pred * scale + self.data_mean
-                omega_minus_2_phys = x_minus_2_pred * scale + self.data_mean
-                omega_minus_1_phys = x_minus_1_pred * scale + self.data_mean
-                omega_plus_1_phys = x_plus_1_pred * scale + self.data_mean
-                omega_plus_2_phys = x_plus_2_pred * scale + self.data_mean
+                (
+                    omega_minus_2_phys,
+                    omega_minus_1_phys,
+                    x0_phys,
+                    omega_plus_1_phys,
+                    omega_plus_2_phys,
+                ) = physics_fields
 
                 loss_smooth_space = self.spatial_smoothness_loss(x0_phys)
                 loss_smooth_time = self.temporal_second_difference_loss(
@@ -1062,18 +1033,7 @@ class DDPMTrainer:
                     omega_plus_1_phys,
                 )
 
-                # FFT operations stay in float32 even when network inference
-                # above uses AMP, matching the evaluator's spatial precision.
-                residual = self.pde_residual(
-                    omega_minus_2_phys.float(),
-                    omega_minus_1_phys.float(),
-                    x0_phys.float(),
-                    omega_plus_1_phys.float(),
-                    omega_plus_2_phys.float(),
-                )
-                loss_phys = F.mse_loss(
-                    residual, torch.zeros_like(residual)
-                )
+                residual, loss_phys = self._physics_residual_and_loss(physics_fields)
 
                 if self.cfg.auto_scale_physics:
                     physics_scale, weighted_phys = (
@@ -1278,6 +1238,29 @@ class DDPMTrainer:
         )
 
     @torch.no_grad()
+    def eval_physics_loss(
+        self, loader: DataLoader, num_batches: Optional[int] = None
+    ) -> float:
+        """Estimate the raw MLflow train_loss_physics at fixed model weights."""
+        self.model.eval()
+        total_loss = 0.0
+        total_examples = 0
+        for batch_idx, batch in enumerate(loader):
+            if num_batches is not None and batch_idx >= num_batches:
+                break
+            batch_size = batch[1].size(0)
+            n_phys = min(batch_size, self.cfg.physics_examples_per_batch)
+            with torch.autocast("cuda", enabled=self.cfg.use_amp and self.device.type == "cuda"):
+                fields = self._predict_physics_fields(batch, n_phys)
+                _, loss = self._physics_residual_and_loss(fields)
+            total_loss += loss.item() * batch_size
+            total_examples += batch_size
+
+        if total_examples == 0:
+            raise ValueError("Physics loss evaluation produced no examples")
+        return total_loss / total_examples
+
+    @torch.no_grad()
     def eval_data_loss(
         self,
         loader: DataLoader,
@@ -1352,6 +1335,19 @@ class DDPMTrainer:
         return float(np.mean(mses)) if mses else float("nan")
 
 
+def _save_epoch_checkpoint(checkpoint: Dict[str, Any], out_dir: str) -> None:
+    """Keep a separate snapshot for each completed epoch in this MLflow run."""
+    checkpoint_dir = os.path.join(out_dir, "checkpoints", checkpoint["mlflow_run_id"])
+    os.makedirs(checkpoint_dir, exist_ok=True)
+    filename = f"epoch_{checkpoint['last_epoch']:04d}.pt"
+    checkpoint_path = os.path.join(checkpoint_dir, filename)
+    with tempfile.TemporaryDirectory(dir=checkpoint_dir) as staging_dir:
+        staged_path = os.path.join(staging_dir, filename)
+        torch.save(checkpoint, staged_path)
+        os.replace(staged_path, checkpoint_path)
+    print(f"Saved epoch checkpoint: {os.path.abspath(checkpoint_path)}")
+
+
 # -------------------------
 # Main: build loaders, train, test sample
 # -------------------------
@@ -1397,24 +1393,7 @@ def run_training(
     train_ds = NavierStokesSparseDataset(train_full, mean=train_mean, std=train_std, sensor_stride=8)
     test_ds = NavierStokesSparseDataset(test_full, mean=train_mean, std=train_std, sensor_stride=8)
 
-    cfg = DiffusionConfig(
-        T=1000,
-        beta_schedule="cosine",
-        emb_dim=256,
-        base_ch=64,
-        drop_prob=0,
-        lr=2e-4,
-        batch_size=64,
-        num_workers=0,  # Set to 0 for macOS compatibility (multiprocessing issues)
-        grad_clip=1.0,
-        epochs=30,
-        guidance_scale=1.0,
-        use_amp=True,
-        dt_phys=0.001,
-        reynolds_number=250.0,
-        viscosity=0.004,
-        forcing_wavenumber=4,
-    )
+    cfg = DiffusionConfig()
 
     train_loader = DataLoader(
         train_ds,
@@ -1525,6 +1504,7 @@ def run_training(
                 "mlflow_run_id": run_id,
                 "data_loss": data_loss,
             }
+            _save_epoch_checkpoint(ckpt, out_dir)
             torch.save(ckpt, os.path.join(out_dir, "conditional.pt"))
             print("Saved conditional.pt (pre-eval).")
 
@@ -1658,64 +1638,89 @@ def _diffusion_config_from_ckpt(cfg_dict: Dict[str, Any]) -> DiffusionConfig:
 
 def _cfgconditional_resume_config(
     cfg_dict: Dict[str, Any],
-    additional_epochs: int,
-    dt_phys: float = KOLMOGOROV_DT_PHYS,
-    reynolds_number: float = KOLMOGOROV_REYNOLDS_NUMBER,
-    viscosity: float = KOLMOGOROV_VISCOSITY,
-    forcing_wavenumber: int = KOLMOGOROV_FORCING_WAVENUMBER,
-    auto_scale_physics: bool = True,
-    physics_loss_target_ratio: float = 1.0,
-    physics_loss_target_warmup_ratio: float = 0.8,
-    physics_examples_per_batch: int = 8,
-    physics_t_max: int = 100,
+    additional_epochs: Optional[int] = None,
+    dt_phys: Optional[float] = None,
+    reynolds_number: Optional[float] = None,
+    viscosity: Optional[float] = None,
+    forcing_wavenumber: Optional[int] = None,
+    auto_scale_physics: Optional[bool] = None,
+    physics_loss_target_ratio: Optional[float] = None,
+    physics_loss_target_warmup_ratio: Optional[float] = None,
+    physics_examples_per_batch: Optional[int] = None,
+    physics_t_max: Optional[int] = None,
 ) -> DiffusionConfig:
     """Migrate a cfgConditional config to the current physics-aware config.
 
-    Architecture and diffusion settings are retained from the checkpoint.
-    Physics settings are deliberately supplied by the continuation run because
-    legacy cfgConditional checkpoints contain an older diagnostic PDE config
-    and do not contain all fields required by the Kolmogorov residual.
+    Model-architecture compatibility settings are retained from the checkpoint.
+    All diffusion, optimization, loader, epoch, and physics defaults come only
+    from ``DiffusionConfig``. Non-``None`` arguments explicitly override them.
+    Legacy checkpoint physics values are ignored because cfgConditional
+    checkpoints may contain obsolete diagnostic PDE settings.
     """
-    if additional_epochs <= 0:
-        raise ValueError("additional_epochs must be positive")
-    if dt_phys <= 0:
+    checkpoint_cfg = _diffusion_config_from_ckpt(cfg_dict)
+    cfg = DiffusionConfig()
+
+    # These must match the source checkpoint. Every other training value is
+    # deliberately taken from DiffusionConfig above, making that dataclass the
+    # single editable source of defaults for continuation training.
+    compatibility_fields = ("emb_dim", "base_ch")
+    for field_name in compatibility_fields:
+        setattr(cfg, field_name, getattr(checkpoint_cfg, field_name))
+
+    cfg.epochs = (
+        cfg.epochs
+        if additional_epochs is None
+        else int(additional_epochs)
+    )
+    overrides = {
+        "dt_phys": dt_phys,
+        "reynolds_number": reynolds_number,
+        "viscosity": viscosity,
+        "forcing_wavenumber": forcing_wavenumber,
+        "auto_scale_physics": auto_scale_physics,
+        "physics_loss_target_ratio": physics_loss_target_ratio,
+        "physics_loss_target_warmup_ratio": physics_loss_target_warmup_ratio,
+        "physics_examples_per_batch": physics_examples_per_batch,
+        "physics_t_max": physics_t_max,
+    }
+    for field_name, value in overrides.items():
+        if value is not None:
+            setattr(cfg, field_name, value)
+
+    if cfg.epochs <= 0:
+        raise ValueError("epochs must be positive")
+    if cfg.dt_phys <= 0:
         raise ValueError("dt_phys must be positive")
-    if reynolds_number <= 0:
+    if cfg.reynolds_number <= 0:
         raise ValueError("reynolds_number must be positive")
     if not math.isclose(
-        viscosity, 1.0 / reynolds_number, rel_tol=1e-7, abs_tol=1e-12
+        cfg.viscosity,
+        1.0 / cfg.reynolds_number,
+        rel_tol=1e-7,
+        abs_tol=1e-12,
     ):
         raise ValueError(
             "viscosity must equal 1 / reynolds_number; "
-            f"got viscosity={viscosity}, reynolds_number={reynolds_number}"
+            f"got viscosity={cfg.viscosity}, "
+            f"reynolds_number={cfg.reynolds_number}"
         )
-    if forcing_wavenumber <= 0:
+    if cfg.forcing_wavenumber <= 0:
         raise ValueError("forcing_wavenumber must be positive")
-    if physics_loss_target_ratio < 0:
+    if cfg.physics_loss_target_ratio < 0:
         raise ValueError("physics_loss_target_ratio must be nonnegative")
-    if not 0 < physics_loss_target_warmup_ratio <= 1:
+    if not 0 < cfg.physics_loss_target_warmup_ratio <= 1:
         raise ValueError(
             "physics_loss_target_warmup_ratio must be in (0, 1]"
         )
-    if physics_examples_per_batch <= 0:
+    if cfg.physics_examples_per_batch <= 0:
         raise ValueError("physics_examples_per_batch must be positive")
-    if physics_t_max <= 0:
+    if cfg.physics_examples_per_batch > cfg.batch_size:
+        raise ValueError(
+            "physics_examples_per_batch cannot exceed batch_size; "
+            f"got {cfg.physics_examples_per_batch} and {cfg.batch_size}"
+        )
+    if cfg.physics_t_max <= 0:
         raise ValueError("physics_t_max must be positive")
-
-    cfg = _diffusion_config_from_ckpt(cfg_dict)
-    cfg.epochs = int(additional_epochs)
-    cfg.dt_phys = float(dt_phys)
-    cfg.reynolds_number = float(reynolds_number)
-    cfg.viscosity = float(viscosity)
-    cfg.forcing_wavenumber = int(forcing_wavenumber)
-    cfg.low_freq_k_cutoff = None
-    cfg.auto_scale_physics = bool(auto_scale_physics)
-    cfg.physics_loss_target_ratio = float(physics_loss_target_ratio)
-    cfg.physics_loss_target_warmup_ratio = float(
-        physics_loss_target_warmup_ratio
-    )
-    cfg.physics_examples_per_batch = int(physics_examples_per_batch)
-    cfg.physics_t_max = int(physics_t_max)
     return cfg
 
 
@@ -1732,20 +1737,20 @@ def run_training_resume(
     data,
     ckpt_path: str,
     out_dir: str,
-    additional_epochs: int,
+    additional_epochs: Optional[int] = None,
     mlflow_run_id: Optional[str] = None,
     seed: int = 0,
     epoch_offset: Optional[int] = None,
     restore_optimizer: bool = True,
-    dt_phys: float = KOLMOGOROV_DT_PHYS,
-    reynolds_number: float = KOLMOGOROV_REYNOLDS_NUMBER,
-    viscosity: float = KOLMOGOROV_VISCOSITY,
-    forcing_wavenumber: int = KOLMOGOROV_FORCING_WAVENUMBER,
-    auto_scale_physics: bool = True,
-    physics_loss_target_ratio: float = 1.0,
-    physics_loss_target_warmup_ratio: float = 0.8,
-    physics_examples_per_batch: int = 8,
-    physics_t_max: int = 100,
+    dt_phys: Optional[float] = None,
+    reynolds_number: Optional[float] = None,
+    viscosity: Optional[float] = None,
+    forcing_wavenumber: Optional[int] = None,
+    auto_scale_physics: Optional[bool] = None,
+    physics_loss_target_ratio: Optional[float] = None,
+    physics_loss_target_warmup_ratio: Optional[float] = None,
+    physics_examples_per_batch: Optional[int] = None,
+    physics_t_max: Optional[int] = None,
     mlflow_dir: Optional[str] = None,
 ):
     """
@@ -1755,8 +1760,8 @@ def run_training_resume(
     - Reloads optimizer and GradScaler state when requested and compatible.
     - Uses `train_mean` / `train_std` from the checkpoint (same normalization as original run).
     - Migrates the legacy config to the current five-frame physics objective.
-    - Overrides legacy PDE values with the Kolmogorov simulation settings passed
-      to this function (defaults match kolmogorov_demo.ipynb).
+    - Uses ``DiffusionConfig`` as the single source of continuation defaults.
+      Any non-``None`` argument passed here is an explicit override.
     - Writes checkpoints to `out_dir` and MLflow tracking data to `mlflow_dir`.
       If `mlflow_dir` is omitted, it defaults to `out_dir/mlruns`.
     - Recomputes and verifies the checkpoint's canonical data loss, then logs
@@ -1769,8 +1774,6 @@ def run_training_resume(
     Returns:
         (best_ckpt_path, (train_mean, train_std), cfg)
     """
-    if additional_epochs <= 0:
-        raise ValueError("additional_epochs must be positive")
     if not os.path.isfile(ckpt_path):
         raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}")
 
@@ -1818,7 +1821,13 @@ def run_training_resume(
         physics_examples_per_batch=physics_examples_per_batch,
         physics_t_max=physics_t_max,
     )
+    additional_epochs = cfg.epochs
     print("Loaded diffusion/model settings from the cfgConditional checkpoint.")
+    print(
+        "Continuation training: "
+        f"epochs={cfg.epochs}, batch_size={cfg.batch_size}, lr={cfg.lr}, "
+        f"T={cfg.T}, beta_schedule={cfg.beta_schedule}"
+    )
     print(
         "Continuation physics: "
         f"dt={cfg.dt_phys}, Re={cfg.reynolds_number}, nu={cfg.viscosity}, "
@@ -1895,7 +1904,15 @@ def run_training_resume(
     if restore_optimizer and ckpt.get("optimizer") is not None:
         try:
             trainer.opt.load_state_dict(ckpt["optimizer"])
-            print("Loaded optimizer state from checkpoint.")
+            # Optimizer state restoration also restores its old learning rate.
+            # Reapply DiffusionConfig.lr so the centralized continuation
+            # default (or a future explicit override) remains authoritative.
+            for parameter_group in trainer.opt.param_groups:
+                parameter_group["lr"] = cfg.lr
+            print(
+                "Loaded optimizer state from checkpoint and applied "
+                f"continuation lr={cfg.lr}."
+            )
         except (ValueError, RuntimeError) as exc:
             trainer.opt = torch.optim.AdamW(trainer.model.parameters(), lr=cfg.lr)
             print(f"Could not load optimizer state; using a fresh AdamW optimizer: {exc}")
@@ -2082,6 +2099,7 @@ def run_training_resume(
                 "resumed_from_ckpt": os.path.abspath(ckpt_path),
                 "data_loss": data_loss,
             }
+            _save_epoch_checkpoint(payload, out_dir)
             torch.save(payload, os.path.join(out_dir, "conditional.pt"))
 
             test_mse = trainer.eval_recon_mse(test_loader, num_batches=2)
