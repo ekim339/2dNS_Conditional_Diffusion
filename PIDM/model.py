@@ -42,6 +42,8 @@ KOLMOGOROV_REYNOLDS_NUMBER = 250.0
 KOLMOGOROV_VISCOSITY = 1.0 / KOLMOGOROV_REYNOLDS_NUMBER
 KOLMOGOROV_FORCING_WAVENUMBER = 4
 
+DATA_MSE_TIMESTEP_RANGES = ((0, 99), (100, 299), (300, 599), (600, 999))
+
 
 # -------------------------
 # Utilities
@@ -1260,14 +1262,24 @@ class DDPMTrainer:
             raise ValueError("Physics loss evaluation produced no examples")
         return total_loss / total_examples
 
-    @torch.no_grad()
     def eval_data_loss(
         self,
         loader: DataLoader,
         seed: int,
         num_batches: Optional[int],
     ) -> float:
-        """Evaluate canonical conditional noise-prediction MSE.
+        """Evaluate canonical conditional noise-prediction MSE."""
+        loss, _ = self.eval_data_loss_with_timestep_mse(loader, seed, num_batches)
+        return loss
+
+    @torch.no_grad()
+    def eval_data_loss_with_timestep_mse(
+        self,
+        loader: DataLoader,
+        seed: int,
+        num_batches: Optional[int],
+    ) -> Tuple[float, Dict[str, float]]:
+        """Evaluate canonical noise-prediction MSE overall and by timestep.
 
         This is the cross-stage MLflow ``data_loss`` metric. It intentionally
         uses an ordered loader and a private CPU RNG, so evaluating it does not
@@ -1282,6 +1294,10 @@ class DDPMTrainer:
         generator.manual_seed(int(seed))
         squared_error = 0.0
         elements = 0
+        timestep_ranges = torch.tensor(DATA_MSE_TIMESTEP_RANGES, device=self.device)
+        num_ranges = len(DATA_MSE_TIMESTEP_RANGES)
+        mse_sums = torch.zeros(num_ranges, dtype=torch.float32, device=self.device)
+        sample_counts = torch.zeros(num_ranges, dtype=torch.long, device=self.device)
 
         for batch_idx, (_, x0, _, _, cond, _) in enumerate(loader):
             if num_batches is not None and batch_idx >= num_batches:
@@ -1311,9 +1327,19 @@ class DDPMTrainer:
             )
             elements += noise.numel()
 
+            per_sample_mse = F.mse_loss(eps_pred, noise, reduction="none").flatten(1).mean(dim=1)
+            in_range = (t >= timestep_ranges[:, 0, None]) & (t <= timestep_ranges[:, 1, None])
+            mse_sums += torch.where(in_range, per_sample_mse, 0.0).sum(dim=1)
+            sample_counts += in_range.sum(dim=1)
+
         if elements == 0:
             raise ValueError("data-loss evaluation loader produced no examples")
-        return squared_error / elements
+        # A range with no sampled examples has an undefined MSE.
+        timestep_mse = {
+            f"data_mse_t_{start}_{end}": mse
+            for (start, end), mse in zip(DATA_MSE_TIMESTEP_RANGES, (mse_sums / sample_counts).tolist())
+        }
+        return squared_error / elements, timestep_mse
 
     @torch.no_grad()
     def eval_recon_mse(self, loader: DataLoader, num_batches: int = 2) -> float:
@@ -1486,7 +1512,7 @@ def run_training(
                 train_grad_cosine,
                 train_pcgrad_projection_fraction,
             ) = trainer.train_one_epoch(train_loader, epoch)
-            data_loss = trainer.eval_data_loss(
+            data_loss, timestep_mse = trainer.eval_data_loss_with_timestep_mse(
                 data_loss_loader,
                 seed=cfg.data_loss_eval_seed,
                 num_batches=cfg.data_loss_eval_batches,
@@ -1515,6 +1541,7 @@ def run_training(
             mlflow.log_metric("optimization_data_loss", float(train_loss_data), step=epoch)
             mlflow.log_metric("train_loss_data", float(data_loss), step=epoch)
             mlflow.log_metric("data_loss", float(data_loss), step=epoch)
+            mlflow.log_metrics(timestep_mse, step=epoch)
             mlflow.log_metric("train_loss_physics", float(train_loss_physics), step=epoch)
             mlflow.log_metric("train_loss_physics_weighted", float(train_loss_physics_weighted), step=epoch)
             mlflow.log_metric("train_loss_physics_scale", float(train_loss_physics_scale), step=epoch)
@@ -1648,24 +1675,25 @@ def _cfgconditional_resume_config(
     physics_loss_target_warmup_ratio: Optional[float] = None,
     physics_examples_per_batch: Optional[int] = None,
     physics_t_max: Optional[int] = None,
+    use_checkpoint_config: bool = False,
 ) -> DiffusionConfig:
-    """Migrate a cfgConditional config to the current physics-aware config.
-
-    Model-architecture compatibility settings are retained from the checkpoint.
-    All diffusion, optimization, loader, epoch, and physics defaults come only
-    from ``DiffusionConfig``. Non-``None`` arguments explicitly override them.
-    Legacy checkpoint physics values are ignored because cfgConditional
-    checkpoints may contain obsolete diagnostic PDE settings.
-    """
+    """Build the continuation config and apply any explicit overrides."""
     checkpoint_cfg = _diffusion_config_from_ckpt(cfg_dict)
-    cfg = DiffusionConfig()
-
-    # These must match the source checkpoint. Every other training value is
-    # deliberately taken from DiffusionConfig above, making that dataclass the
-    # single editable source of defaults for continuation training.
-    compatibility_fields = ("emb_dim", "base_ch")
-    for field_name in compatibility_fields:
-        setattr(cfg, field_name, getattr(checkpoint_cfg, field_name))
+    if use_checkpoint_config:
+        cfg = checkpoint_cfg
+        # Pure-diffusion checkpoints can omit PIDM settings whose defaults
+        # depend on the saved batch size or diffusion schedule.
+        if "physics_examples_per_batch" not in cfg_dict:
+            cfg.physics_examples_per_batch = min(cfg.physics_examples_per_batch, cfg.batch_size)
+        if "physics_t_max" not in cfg_dict:
+            cfg.physics_t_max = min(cfg.physics_t_max, cfg.T)
+        # Some legacy checkpoints stored just one of these related values.
+        if "reynolds_number" not in cfg_dict and "viscosity" in cfg_dict and cfg.viscosity > 0:
+            cfg.reynolds_number = 1.0 / cfg.viscosity
+        elif "viscosity" not in cfg_dict and "reynolds_number" in cfg_dict and cfg.reynolds_number > 0:
+            cfg.viscosity = 1.0 / cfg.reynolds_number
+    else:
+        cfg = DiffusionConfig(emb_dim=checkpoint_cfg.emb_dim, base_ch=checkpoint_cfg.base_ch)
 
     cfg.epochs = (
         cfg.epochs
@@ -1752,16 +1780,18 @@ def run_training_resume(
     physics_examples_per_batch: Optional[int] = None,
     physics_t_max: Optional[int] = None,
     mlflow_dir: Optional[str] = None,
+    use_checkpoint_config: bool = False,
 ):
     """
-    Extend a checkpoint produced by ddpm_sparse_cfg/cfgConditional.py.
+    Extend training from a compatible conditional diffusion checkpoint.
 
     - Reloads the compatible ConditionalDDPM model weights.
     - Reloads optimizer and GradScaler state when requested and compatible.
     - Uses `train_mean` / `train_std` from the checkpoint (same normalization as original run).
-    - Migrates the legacy config to the current five-frame physics objective.
-    - Uses ``DiffusionConfig`` as the single source of continuation defaults.
-      Any non-``None`` argument passed here is an explicit override.
+    - Uses the saved training settings when ``use_checkpoint_config`` is true.
+      ``DiffusionConfig`` supplies defaults for settings the checkpoint lacks.
+    - The saved or default ``epochs`` sets the continuation length unless
+      ``additional_epochs`` is passed. Explicit overrides take precedence.
     - Writes checkpoints to `out_dir` and MLflow tracking data to `mlflow_dir`.
       If `mlflow_dir` is omitted, it defaults to `out_dir/mlruns`.
     - Recomputes and verifies the checkpoint's canonical data loss, then logs
@@ -1820,9 +1850,11 @@ def run_training_resume(
         physics_loss_target_warmup_ratio=physics_loss_target_warmup_ratio,
         physics_examples_per_batch=physics_examples_per_batch,
         physics_t_max=physics_t_max,
+        use_checkpoint_config=use_checkpoint_config,
     )
     additional_epochs = cfg.epochs
-    print("Loaded diffusion/model settings from the cfgConditional checkpoint.")
+    config_source = "saved checkpoint settings" if use_checkpoint_config else "DiffusionConfig defaults"
+    print(f"Continuation config source: {config_source}")
     print(
         "Continuation training: "
         f"epochs={cfg.epochs}, batch_size={cfg.batch_size}, lr={cfg.lr}, "
@@ -2080,7 +2112,7 @@ def run_training_resume(
                 train_grad_cosine,
                 train_pcgrad_projection_fraction,
             ) = trainer.train_one_epoch(train_loader, i)
-            data_loss = trainer.eval_data_loss(
+            data_loss, timestep_mse = trainer.eval_data_loss_with_timestep_mse(
                 data_loss_loader,
                 seed=cfg.data_loss_eval_seed,
                 num_batches=cfg.data_loss_eval_batches,
@@ -2109,6 +2141,7 @@ def run_training_resume(
             mlflow.log_metric("optimization_data_loss", float(train_loss_data), step=metric_step)
             mlflow.log_metric("train_loss_data", float(data_loss), step=metric_step)
             mlflow.log_metric("data_loss", float(data_loss), step=metric_step)
+            mlflow.log_metrics(timestep_mse, step=metric_step)
             mlflow.log_metric("train_loss_physics", float(train_loss_physics), step=metric_step)
             mlflow.log_metric("train_loss_physics_weighted", float(train_loss_physics_weighted), step=metric_step)
             mlflow.log_metric("train_loss_physics_scale", float(train_loss_physics_scale), step=metric_step)

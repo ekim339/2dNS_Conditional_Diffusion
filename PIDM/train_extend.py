@@ -1,14 +1,12 @@
-"""Continue a cfgConditional checkpoint with Kolmogorov physics loss.
+"""Continue PIDM training from a conditional diffusion checkpoint.
 
-Edit paths/runtime settings below and training defaults in
-``PIDM/model.py::DiffusionConfig``, then run:
+Set the paths and runtime settings below, then run:
 
     python PIDM/train_extend.py
 
-The source checkpoint is never overwritten because it is loaded from the
-``pure_diffusion`` subdirectory. New ``conditional.pt`` and ``best.pt`` files
-are written to CHECKPOINT_OUTPUT_DIR, while MLflow data is written to
-MLFLOW_DIR.
+Training settings come from the checkpoint. PIDM defaults supply settings
+that older checkpoints lack. Checkpoints are written to CHECKPOINT_OUTPUT_DIR
+and MLflow data to MLFLOW_DIR.
 """
 
 from pathlib import Path
@@ -29,7 +27,7 @@ except ImportError:  # Direct execution: python PIDM/train_extend.py
 # use best.pt here: it can represent an earlier epoch and break the epoch-30
 # data-loss handoff comparison.
 CHECKPOINT_PATH = Path(
-    "/content/drive/MyDrive/Lab/CondDiff/pure_diffusion1/conditional.pt"
+    "/content/drive/MyDrive/Lab/CondDiff/best.pt"
 )
 
 # Use the exact same ordered array that was passed to cfgConditional.py. The
@@ -40,11 +38,12 @@ DATA_PATH = Path(
 )
 
 # Continued-training checkpoints and MLflow data are stored separately.
-CHECKPOINT_OUTPUT_DIR = Path("/content/drive/MyDrive/Lab/CondDiff")
+CHECKPOINT_OUTPUT_DIR = Path("/content/drive/MyDrive/Lab/CondDiff/retrain_from_epoch4")
 MLFLOW_DIR = Path("/content/drive/MyDrive/Lab/CondDiff/mlruns")
 
 SEED = 0
 RESTORE_OPTIMIZER = True
+ADDITIONAL_EPOCHS = 6  # Use the checkpoint's saved epoch count by default.
 
 # Starts a new MLflow run by default. Set this to an existing run ID only when
 # that run lives under MLFLOW_DIR and you intentionally want to append.
@@ -74,7 +73,6 @@ def main() -> None:
     print(f"Data:              {DATA_PATH.resolve()} {data.shape} {data.dtype}")
     print(f"Checkpoint output: {CHECKPOINT_OUTPUT_DIR.resolve()}")
     print(f"MLflow directory:  {MLFLOW_DIR.resolve()}")
-    print("Training defaults: DiffusionConfig in PIDM/model.py")
 
     best_path, stats, cfg = run_training_resume(
         data=data,
@@ -85,6 +83,8 @@ def main() -> None:
         seed=SEED,
         epoch_offset=EPOCH_OFFSET,
         restore_optimizer=RESTORE_OPTIMIZER,
+        additional_epochs=ADDITIONAL_EPOCHS,
+        use_checkpoint_config=True,
     )
 
     print(f"Finished. Best extended checkpoint: {best_path}")
