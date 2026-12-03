@@ -23,7 +23,7 @@ import os
 import tempfile
 import time
 from dataclasses import dataclass
-from typing import Optional, Tuple, Dict, Any
+from typing import Any, Dict, NamedTuple, Optional, Tuple
 
 import numpy as np
 import torch
@@ -430,6 +430,20 @@ class DiffusionConfig:
     # Retained for old checkpoint compatibility; the exact repository RHS does
     # not apply this optional filter.
     low_freq_k_cutoff: Optional[float] = None
+
+
+class TrainingEpochMetrics(NamedTuple):
+    train_loss: float
+    optimization_data_loss: float
+    train_loss_physics: float
+    train_loss_physics_weighted: float
+    train_loss_physics_scale: float
+    train_loss_spatial_nonsmoothness: float
+    train_loss_time_acceleration: float
+    train_grad_data_norm: float
+    train_grad_physics_norm: float
+    train_grad_cosine: float
+    train_pcgrad_projection_fraction: float
 
 
 class DDPMTrainer:
@@ -938,8 +952,11 @@ class DDPMTrainer:
         residual = self.pde_residual(*(field.float() for field in fields))
         return residual, F.mse_loss(residual, torch.zeros_like(residual))
 
-    def train_one_epoch(self, loader: DataLoader, epoch: int):
-        self.model.train()
+    def train_one_epoch(
+        self, loader: DataLoader, epoch: int, *, update_parameters: bool = True
+    ) -> TrainingEpochMetrics:
+        """Compute epoch metrics, optionally keeping the model weights fixed."""
+        self.model.train(update_parameters)
         total_loss = 0.0
         total_diff_loss = 0.0
         total_phys_loss = 0.0
@@ -967,13 +984,14 @@ class DDPMTrainer:
             warmup_ratio=self.cfg.physics_loss_target_warmup_ratio,
         )
 
-        print(
-            f"  Starting epoch {epoch} ({num_batches} batches) | "
-            f"physics examples/batch={self.cfg.physics_examples_per_batch}, "
-            f"t_phys in [0,{self.cfg.physics_t_max}), "
-            f"target ratio={physics_target_ratio_epoch:.6f}, "
-            f"PCGrad={'enabled' if self.cfg.use_pcgrad else 'disabled'}"
-        )
+        if update_parameters:
+            print(
+                f"  Starting epoch {epoch} ({num_batches} batches) | "
+                f"physics examples/batch={self.cfg.physics_examples_per_batch}, "
+                f"t_phys in [0,{self.cfg.physics_t_max}), "
+                f"target ratio={physics_target_ratio_epoch:.6f}, "
+                f"PCGrad={'enabled' if self.cfg.use_pcgrad else 'disabled'}"
+            )
 
         for batch_idx, (
             omega_before,
@@ -992,7 +1010,8 @@ class DDPMTrainer:
             x_t = self.q_sample(x0, t, noise)
 
             cond_mask = (torch.rand(B, device=self.device) > self.cfg.drop_prob)
-            self.opt.zero_grad(set_to_none=True)
+            if update_parameters:
+                self.opt.zero_grad(set_to_none=True)
 
             with torch.cuda.amp.autocast(enabled=(self.cfg.use_amp and self.device.type == "cuda")):
                 idx_c = torch.nonzero(cond_mask, as_tuple=False).squeeze(1)
@@ -1015,10 +1034,13 @@ class DDPMTrainer:
 
                 loss_diff = loss / max(denom, 1)
 
-                # Physics sampling is independent of the diffusion loss above.
+                # Evaluation can include a final partial batch.
+                n_phys = self.cfg.physics_examples_per_batch
+                if not update_parameters:
+                    n_phys = min(B, n_phys)
                 physics_fields = self._predict_physics_fields(
                     (omega_before, x0, omega_after, cond_before, cond, cond_after),
-                    self.cfg.physics_examples_per_batch,
+                    n_phys,
                 )
                 (
                     omega_minus_2_phys,
@@ -1061,7 +1083,7 @@ class DDPMTrainer:
                     weighted_phys_raw = physics_scale * loss_phys
                     weighted_phys = torch.clamp(weighted_phys_raw, max=5.0)
 
-                if loss_phys.item() > 1e8:
+                if update_parameters and loss_phys.item() > 1e8:
                     with torch.no_grad():
                         print("\n" + "=" * 80)
                         print(f"Large physics loss detected at epoch {epoch}, batch {batch_idx + 1}/{num_batches}")
@@ -1152,16 +1174,17 @@ class DDPMTrainer:
                 gradient_scale=self.scaler.get_scale(),
                 use_pcgrad=self.cfg.use_pcgrad,
             )
-            for parameter, combined_gradient in zip(
-                trainable_parameters, combined_gradients
-            ):
-                parameter.grad = combined_gradient
+            if update_parameters:
+                for parameter, combined_gradient in zip(
+                    trainable_parameters, combined_gradients
+                ):
+                    parameter.grad = combined_gradient
 
-            if self.cfg.grad_clip is not None:
-                self.scaler.unscale_(self.opt)
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg.grad_clip)
-            self.scaler.step(self.opt)
-            self.scaler.update()
+                if self.cfg.grad_clip is not None:
+                    self.scaler.unscale_(self.opt)
+                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg.grad_clip)
+                self.scaler.step(self.opt)
+                self.scaler.update()
 
             total_loss += float(loss.item()) * B
             total_diff_loss += float(loss_diff.item()) * B
@@ -1176,7 +1199,9 @@ class DDPMTrainer:
             total_pcgrad_projection += float(projection_applied) * B
             n += B
 
-            if (batch_idx + 1) % max(1, num_batches // 10) == 0 or (batch_idx + 1) % 10 == 0:
+            if update_parameters and (
+                (batch_idx + 1) % max(1, num_batches // 10) == 0 or (batch_idx + 1) % 10 == 0
+            ):
                 current_avg_loss = total_loss / max(n, 1)
                 current_avg_diff = total_diff_loss / max(n, 1)
                 current_avg_phys = total_phys_loss / max(n, 1)
@@ -1199,6 +1224,8 @@ class DDPMTrainer:
                         f"Avg WeightedPhys: {current_avg_weighted_phys:.6f}"
                     )
 
+        if not update_parameters and n == 0:
+            raise ValueError("Training metrics evaluation produced no valid batches")
         avg_loss = total_loss / max(n, 1)
         avg_diff_loss = total_diff_loss / max(n, 1)
         avg_phys_loss = total_phys_loss / max(n, 1)
@@ -1210,22 +1237,23 @@ class DDPMTrainer:
         avg_physics_grad_norm = total_physics_grad_norm / max(n, 1)
         avg_gradient_cosine = total_gradient_cosine / max(n, 1)
         pcgrad_projection_fraction = total_pcgrad_projection / max(n, 1)
-        print(
-            f"  Epoch {epoch} complete | Average Loss: {avg_loss:.6f} | "
-            f"Average Diff: {avg_diff_loss:.6f} | Average Phys: {avg_phys_loss:.6f} | "
-            f"Average Weighted Phys: {avg_weighted_phys_loss:.6f} | "
-            f"Average Phys Scale: {avg_phys_scale:.6e} | "
-            f"Spatial nonsmoothness: {avg_smooth_space_loss:.6f} | "
-            f"Time acceleration: {avg_smooth_time_loss:.6f}"
-        )
-        print(
-            "  Gradient diagnostics | "
-            f"Data norm: {avg_data_grad_norm:.6e} | "
-            f"Physics norm: {avg_physics_grad_norm:.6e} | "
-            f"Pre-projection cosine: {avg_gradient_cosine:+.6f} | "
-            f"PCGrad projection fraction: {pcgrad_projection_fraction:.3f}"
-        )
-        return (
+        if update_parameters:
+            print(
+                f"  Epoch {epoch} complete | Average Loss: {avg_loss:.6f} | "
+                f"Average Diff: {avg_diff_loss:.6f} | Average Phys: {avg_phys_loss:.6f} | "
+                f"Average Weighted Phys: {avg_weighted_phys_loss:.6f} | "
+                f"Average Phys Scale: {avg_phys_scale:.6e} | "
+                f"Spatial nonsmoothness: {avg_smooth_space_loss:.6f} | "
+                f"Time acceleration: {avg_smooth_time_loss:.6f}"
+            )
+            print(
+                "  Gradient diagnostics | "
+                f"Data norm: {avg_data_grad_norm:.6e} | "
+                f"Physics norm: {avg_physics_grad_norm:.6e} | "
+                f"Pre-projection cosine: {avg_gradient_cosine:+.6f} | "
+                f"PCGrad projection fraction: {pcgrad_projection_fraction:.3f}"
+            )
+        return TrainingEpochMetrics(
             avg_loss,
             avg_diff_loss,
             avg_phys_loss,
@@ -2124,6 +2152,7 @@ def run_training_resume(
                 "train_mean": train_mean,
                 "train_std": train_std,
                 "last_epoch": global_step,
+                "pidm_epoch": i,
                 "optimizer": trainer.opt.state_dict(),
                 "scaler": trainer.scaler.state_dict() if hasattr(trainer.scaler, "state_dict") else None,
                 "best_test_recon_mse": best_test,
@@ -2202,6 +2231,7 @@ def run_training_resume(
             "train_mean": train_mean,
             "train_std": train_std,
             "last_epoch": start_step + additional_epochs,
+            "pidm_epoch": additional_epochs,
             "optimizer": trainer.opt.state_dict(),
             "scaler": trainer.scaler.state_dict() if hasattr(trainer.scaler, "state_dict") else None,
             "best_test_recon_mse": best_test,

@@ -2,8 +2,8 @@
 
 For every selected center frame, the PIDM independently predicts the five
 consecutive vorticity fields from k-2 through k+2 from their sparse observations.
-The residual is computed only from those predictions. Ground-truth vorticity is
-used only for reconstruction metrics.
+Generated-sample residuals use those predictions. The evaluator also
+recomputes MLflow metrics using the checkpoint and the original dataset.
 
 The five-frame temporal weak form matches ``PIDM/model.py`` and integrates the
 spatial RHS with composite Simpson quadrature. The strong form uses the same
@@ -25,16 +25,16 @@ try:
     from .model import (
         ConditionalDDPM,
         DDPMTrainer,
-        DiffusionConfig,
         NavierStokesSparseDataset,
+        _cfgconditional_resume_config,
         default_device,
     )
 except ImportError:  # Direct execution from PIDM/.
     from model import (
         ConditionalDDPM,
         DDPMTrainer,
-        DiffusionConfig,
         NavierStokesSparseDataset,
+        _cfgconditional_resume_config,
         default_device,
     )
 
@@ -44,6 +44,7 @@ DT_SAVE = 0.001
 REYNOLDS_NUMBER = 250.0
 VISCOSITY = 0.004
 FORCING_WAVENUMBER = 4
+TRAIN_PHYSICS_LABEL = "train_loss_physics (checkpoint estimate on train samples)"
 
 
 class KolmogorovResidual:
@@ -495,11 +496,61 @@ def evaluate_on_test(
     return metrics
 
 
-def _config_from_checkpoint(cfg_dict: Dict) -> DiffusionConfig:
-    fields = set(DiffusionConfig.__dataclass_fields__)
-    return DiffusionConfig(
-        **{key: value for key, value in cfg_dict.items() if key in fields}
+def _checkpoint_phase_epoch(
+    checkpoint: Dict, phase_length: int, training_epoch: Optional[int]
+) -> int:
+    if training_epoch is not None:
+        return training_epoch
+    if "pidm_epoch" in checkpoint:
+        return int(checkpoint["pidm_epoch"])
+
+    global_epoch = int(checkpoint.get("last_epoch", phase_length))
+    if checkpoint.get("resumed_from_ckpt") or "last_epoch" not in checkpoint:
+        inferred_epoch = min(global_epoch, phase_length)
+        print(
+            f"Inferred training phase epoch {inferred_epoch}. "
+            "Set --training-epoch to the original phase epoch if it differs."
+        )
+        return inferred_epoch
+    return global_epoch
+
+
+def _recompute_mlflow_metrics(
+    trainer: DDPMTrainer,
+    diagnostic_loader: DataLoader,
+    data_loss_loader: DataLoader,
+    checkpoint: Dict,
+    training_epoch: int,
+) -> Dict[str, float]:
+    cfg = trainer.cfg
+    scaler_state = checkpoint.get("scaler")
+    if scaler_state:
+        trainer.scaler.load_state_dict(scaler_state)
+    with torch.enable_grad():
+        training_metrics = trainer.train_one_epoch(
+            diagnostic_loader, training_epoch, update_parameters=False
+        )
+
+    data_loss, timestep_mse = trainer.eval_data_loss_with_timestep_mse(
+        data_loss_loader, seed=cfg.data_loss_eval_seed, num_batches=cfg.data_loss_eval_batches
     )
+    saved_data_loss = float(checkpoint.get("data_loss", float("nan")))
+    return {
+        **training_metrics._asdict(),
+        "train_loss_data": data_loss,
+        "data_loss": data_loss,
+        **timestep_mse,
+        "physics_loss_target_ratio": trainer.get_physics_target_ratio(
+            epoch=training_epoch,
+            total_epochs=cfg.epochs,
+            max_target_ratio=cfg.physics_loss_target_ratio,
+            warmup_ratio=cfg.physics_loss_target_warmup_ratio,
+        ),
+        "pidm_epoch": float(training_epoch),
+        "data_loss_recomputed": data_loss,
+        "data_loss_checkpoint": saved_data_loss,
+        "data_loss_handoff_abs_error": abs(data_loss - saved_data_loss),
+    }
 
 
 def run_eval(
@@ -515,8 +566,15 @@ def run_eval(
     reynolds_number: float = REYNOLDS_NUMBER,
     viscosity: float = VISCOSITY,
     forcing_wavenumber: int = FORCING_WAVENUMBER,
+    training_epoch: Optional[int] = None,
+    mlflow_metrics_only: bool = False,
+    train_loss_physics_only: bool = False,
 ) -> Dict[str, Dict[str, float]]:
-    """Evaluate randomly selected, temporally intact PIDM frame windows."""
+    """Recompute MLflow metrics and evaluate generated PIDM frame windows."""
+    if num_batches is not None and num_batches < 1:
+        raise ValueError("num_batches must be positive")
+    if training_epoch is not None and training_epoch < 1:
+        raise ValueError("training_epoch must be positive")
     device = default_device()
     print("Device:", device)
     torch.manual_seed(seed)
@@ -552,59 +610,86 @@ def run_eval(
 
     try:
         checkpoint = torch.load(
-            ckpt_path, map_location=device, weights_only=False
+            ckpt_path, map_location="cpu", weights_only=False
         )
     except TypeError:
-        checkpoint = torch.load(ckpt_path, map_location=device)
+        checkpoint = torch.load(ckpt_path, map_location="cpu")
 
     mean = float(checkpoint["train_mean"])
     std = float(checkpoint["train_std"])
-    cfg_dict = checkpoint["cfg"]
+    cfg = _cfgconditional_resume_config(checkpoint["cfg"], use_checkpoint_config=True)
     if guidance_scale is None:
-        guidance_scale = float(cfg_dict.get("guidance_scale", 1.0))
+        guidance_scale = cfg.guidance_scale
 
-    model = ConditionalDDPM(
-        T=cfg_dict["T"], emb_dim=256, base_ch=64
-    ).to(device)
+    model = ConditionalDDPM(T=cfg.T, emb_dim=cfg.emb_dim, base_ch=cfg.base_ch).to(device)
     model.load_state_dict(checkpoint["model"])
     model.eval()
+    trainer = DDPMTrainer(model, cfg, device, data_mean=mean, data_std=std)
 
-    cfg = _config_from_checkpoint(cfg_dict)
-    # Use the checkpoint's PDE settings for the training-loss estimate.
-    # Older checkpoints stored viscosity without a Reynolds number.
-    if "reynolds_number" not in cfg_dict and cfg.viscosity > 0:
-        cfg.reynolds_number = 1.0 / cfg.viscosity
-    trainer = DDPMTrainer(
-        model, cfg, device, data_mean=mean, data_std=std
-    )
-
-    train_windows = NavierStokesSparseDataset(
-        train_full, mean=mean, std=std, sensor_stride=sensor_stride
-    )
-    test_windows = NavierStokesSparseDataset(
-        test_full, mean=mean, std=std, sensor_stride=sensor_stride
-    )
+    training_windows = NavierStokesSparseDataset(train_full, mean=mean, std=std)
     rng = np.random.default_rng(seed)
-    train_subset, train_indices = _sample_subset(
-        train_windows, samples_per_split, rng
-    )
-    test_subset, test_indices = _sample_subset(
-        test_windows, samples_per_split, rng
-    )
-    print(
-        f"Selected {len(train_indices)} train and {len(test_indices)} test "
-        "center frames without breaking temporal adjacency"
-    )
-
+    train_subset, train_indices = _sample_subset(training_windows, samples_per_split, rng)
+    diagnostic_subset = train_subset
+    if num_batches is not None:
+        diagnostic_subset = Subset(training_windows, train_subset.indices[:num_batches * cfg.batch_size])
     loader_kwargs = {
-        "batch_size": batch_size,
         "shuffle": False,
         "num_workers": 0,
         "pin_memory": device.type == "cuda",
         "drop_last": False,
     }
-    train_loader = DataLoader(train_subset, **loader_kwargs)
-    test_loader = DataLoader(test_subset, **loader_kwargs)
+    diagnostic_loader = DataLoader(diagnostic_subset, batch_size=cfg.batch_size, **loader_kwargs)
+
+    # Keep the checkpoint estimates independent of the full-sampling RNG stream.
+    fork_devices = [device] if device.type == "cuda" else []
+    with torch.random.fork_rng(devices=fork_devices):
+        if train_loss_physics_only:
+            physics_mse = trainer.eval_physics_loss(diagnostic_loader)
+            print(f"{TRAIN_PHYSICS_LABEL}: {physics_mse:.9e}")
+            return {"train": {"train_loss_physics": physics_mse}}
+
+        # Use the same ordered windows and batch size as PIDM's MLflow checks.
+        data_loss_loader = DataLoader(training_windows, batch_size=cfg.batch_size, **loader_kwargs)
+        test_training_windows = NavierStokesSparseDataset(test_full, mean=mean, std=std)
+        test_recon_loader = DataLoader(test_training_windows, batch_size=cfg.batch_size, **loader_kwargs)
+        phase_epoch = _checkpoint_phase_epoch(checkpoint, cfg.epochs, training_epoch)
+        print(f"Recomputing MLflow metrics at fixed checkpoint weights (training phase epoch {phase_epoch}).")
+        checkpoint_metrics = _recompute_mlflow_metrics(
+            trainer, diagnostic_loader, data_loss_loader, checkpoint, phase_epoch
+        )
+
+        print("\nMLFLOW METRICS AT FIXED CHECKPOINT WEIGHTS")
+        for name, value in checkpoint_metrics.items():
+            label = TRAIN_PHYSICS_LABEL if name == "train_loss_physics" else name
+            print(f"{label}: {value:.9e}")
+        print("Computing test_recon_mse on the first two ordered test batches.", flush=True)
+        checkpoint_metrics["test_recon_mse"] = trainer.eval_recon_mse(
+            test_recon_loader, num_batches=2
+        )
+        print(f"test_recon_mse: {checkpoint_metrics['test_recon_mse']:.9e}")
+    if mlflow_metrics_only:
+        return {
+            "train": {"train_loss_physics": checkpoint_metrics["train_loss_physics"]},
+            "mlflow": checkpoint_metrics,
+        }
+
+    test_windows = test_training_windows
+    if sensor_stride != training_windows.sensor_stride:
+        train_windows = NavierStokesSparseDataset(
+            training_windows.x, mean=mean, std=std, sensor_stride=sensor_stride
+        )
+        train_subset = Subset(train_windows, train_subset.indices)
+        test_windows = NavierStokesSparseDataset(
+            test_windows.x, mean=mean, std=std, sensor_stride=sensor_stride
+        )
+    test_subset, test_indices = _sample_subset(test_windows, samples_per_split, rng)
+    print(
+        f"Selected {len(train_indices)} train and {len(test_indices)} test "
+        "center frames without breaking temporal adjacency"
+    )
+
+    train_loader = DataLoader(train_subset, batch_size=batch_size, **loader_kwargs)
+    test_loader = DataLoader(test_subset, batch_size=batch_size, **loader_kwargs)
     residual_evaluator = KolmogorovResidual(
         dt=dt,
         reynolds_number=reynolds_number,
@@ -709,36 +794,21 @@ def run_eval(
     print(f"Residual |max|:  {combined_metrics['residual_absmax']:.9e}")
     print(f"Guidance scale:  {guidance_scale}")
     print(f"{'=' * 60}\n")
-    # Match the training batch size and sensor layout for this estimate.
-    physics_subset = train_subset
-    if sensor_stride != 8:
-        physics_windows = NavierStokesSparseDataset(
-            train_windows.x, mean=mean, std=std, sensor_stride=8
-        )
-        physics_subset = Subset(physics_windows, train_subset.indices)
-    physics_loader = DataLoader(
-        physics_subset, **{**loader_kwargs, "batch_size": cfg.batch_size}
-    )
-    train_metrics["train_loss_physics"] = trainer.eval_physics_loss(
-        physics_loader, num_batches=num_batches
-    )
-    print(
-        "train_loss_physics (checkpoint estimate on train samples): "
-        f"{train_metrics['train_loss_physics']:.9e}"
-    )
+    train_metrics["train_loss_physics"] = checkpoint_metrics["train_loss_physics"]
 
     return {
         "train": train_metrics,
         "test": test_metrics,
         "combined": combined_metrics,
+        "mlflow": checkpoint_metrics,
     }
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Evaluate PIDM reconstructions and the repository-consistent "
-            "five-frame strong and temporal weak Kolmogorov residuals."
+            "Recompute MLflow metrics and evaluate PIDM reconstructions "
+            "with strong and temporal weak Kolmogorov residuals."
         )
     )
     parser.add_argument(
@@ -752,12 +822,28 @@ def parse_args() -> argparse.Namespace:
         ),
         help="Real physical-space vorticity array with shape (N,64,64)",
     )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--mlflow-metrics-only",
+        action="store_true",
+        help="Print only recomputed MLflow metrics",
+    )
+    mode.add_argument(
+        "--train-loss-physics-only",
+        action="store_true",
+        help="Compute only the training-style physics loss without reverse diffusion",
+    )
+    parser.add_argument(
+        "--training-epoch",
+        type=int,
+        help="Override the checkpoint's phase-local epoch for physics weighting",
+    )
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument(
         "--num-batches",
         type=int,
         default=None,
-        help="Batches per split; omit to evaluate every selected center",
+        help="Limit generated and training-diagnostic batches; canonical MLflow checks use their saved settings",
     )
     parser.add_argument("--samples-per-split", type=int, default=100)
     parser.add_argument("--sensor-stride", type=int, default=8)
@@ -787,4 +873,7 @@ if __name__ == "__main__":
         reynolds_number=args.reynolds_number,
         viscosity=args.viscosity,
         forcing_wavenumber=args.forcing_wavenumber,
+        training_epoch=args.training_epoch,
+        mlflow_metrics_only=args.mlflow_metrics_only,
+        train_loss_physics_only=args.train_loss_physics_only,
     )
